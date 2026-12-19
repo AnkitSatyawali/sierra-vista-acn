@@ -54,8 +54,17 @@ def jlog(msg: str, **fields: Any) -> None:
 
 # ----------------------------------------------------------------- app
 app = FastAPI(title="Sierra Vista ACN golden-record service", version="1.0.0")
-store = Store(DB_PATH, measurement_year=int(AS_OF[:4]), as_of=AS_OF)
-METRICS = {"requests_total": 0, "errors_total": 0, "latency_ms_sum": 0.0}
+MEMBER_SCHEMAS = tuple(s.strip() for s in os.getenv("SV_MEMBER_SCHEMAS", "v1,v2").split(",") if s.strip())
+store = Store(DB_PATH, measurement_year=int(AS_OF[:4]), as_of=AS_OF, accepted_schemas=MEMBER_SCHEMAS)
+METRICS = {"requests_total": 0, "errors_total": 0, "latency_ms_sum": 0.0, "v2_mapping_failures_total": 0}
+
+
+def log_ingest(r: Dict[str, Any]) -> None:
+    """Counts + run id only - never row contents (no PHI)."""
+    fails = r.get("v2_mapping_failures", 0)
+    METRICS["v2_mapping_failures_total"] += fails
+    jlog("ingest", run_id=r["run_id"], status=r["status"], schema=r.get("schema"),
+         rows_new=r["rows_new"], rows_rejected=r["rows_rejected"], v2_mapping_failures=fails)
 
 
 def now_clock() -> datetime:
@@ -66,15 +75,18 @@ def now_clock() -> datetime:
 def bootstrap() -> None:
     """Load the bundled exports at startup. Safe to repeat (idempotent)."""
     files = sorted(glob.glob(os.path.join(DATA_DIR, "members_page_*.json")))
+    files += sorted(glob.glob(os.path.join(DATA_DIR, "members_v2_*.json")))
     claims = os.path.join(DATA_DIR, "recent_claims.json")
     for f in files:
         with open(f) as fh:
-            r = store.ingest(DEFAULT_TENANT, SOURCE, "members", json.load(fh), os.path.basename(f))
-        jlog("ingest", run_id=r["run_id"], status=r["status"], rows_new=r["rows_new"], rows_rejected=r["rows_rejected"])
+            payload = json.load(fh)
+        if merge.detect_schema(payload) not in MEMBER_SCHEMAS:
+            jlog("ingest_skipped", file=os.path.basename(f), reason="schema_disabled")
+            continue
+        log_ingest(store.ingest(DEFAULT_TENANT, SOURCE, "members", payload, os.path.basename(f)))
     if os.path.exists(claims):
         with open(claims) as fh:
-            r = store.ingest(DEFAULT_TENANT, SOURCE, "claims", json.load(fh), "recent_claims.json")
-        jlog("ingest", run_id=r["run_id"], status=r["status"], rows_new=r["rows_new"])
+            log_ingest(store.ingest(DEFAULT_TENANT, SOURCE, "claims", json.load(fh), "recent_claims.json"))
 
 
 if os.getenv("SV_BOOTSTRAP", "1") == "1":
@@ -152,6 +164,7 @@ def metrics():
     lines = [
         f"sv_requests_total {METRICS['requests_total']}",
         f"sv_errors_total {METRICS['errors_total']}",
+        f"sv_v2_mapping_failures_total {METRICS['v2_mapping_failures_total']}",
         f"sv_request_latency_ms_avg {METRICS['latency_ms_sum'] / n:.2f}",
         f"sv_golden_members {s['golden_members']}",
         f"sv_rejected_rows {s['rejected_rows']}",
@@ -243,7 +256,7 @@ async def ingest(kind: str, request: Request, file_name: str = "upload.json", p=
     except Exception:
         raise HTTPException(400, "body must be JSON")
     r = store.ingest(p["tenant"], SOURCE, kind, payload, file_name, actor=p["user"])
-    jlog("ingest", run_id=r["run_id"], status=r["status"], rows_new=r["rows_new"], rows_rejected=r["rows_rejected"])
+    log_ingest(r)
     return JSONResponse(r, status_code=200 if r["status"] == "succeeded" else 422)
 
 

@@ -126,6 +126,83 @@ def validate_member(row: Any) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
     return rec, issues
 
 
+def detect_schema(payload: Any) -> str:
+    """'v2' if the file says so or uses the v2 envelope, else 'v1'."""
+    if isinstance(payload, dict) and (payload.get("version") == "v2" or
+                                      ("records" in payload and "data" not in payload)):
+        return "v2"
+    return "v1"
+
+
+def _tier(value: Any) -> Any:
+    """v2 risk.tier is a string like 'T3' -> 3. Anything else is passed through
+    and fails the normal v1 range check (recorded as a data issue)."""
+    if isinstance(value, str) and re.fullmatch(r"[Tt][1-4]", value.strip()):
+        return int(value.strip()[1])
+    return value
+
+
+def v2_to_v1(row: Any) -> Tuple[Dict[str, Any], str]:
+    """Map one Lumenfield v2 member row onto the v1 shape so the existing,
+    tested validation + merge logic is reused unchanged.
+    Returns (v1_row, event_time). Raises RejectRow('v2_mapping:<reason>')."""
+    if not isinstance(row, dict):
+        raise RejectRow("v2_mapping:row_not_object")
+    subject = row.get("subject")
+    if not isinstance(subject, dict):
+        raise RejectRow("v2_mapping:missing_subject")
+    try:
+        event_time = _parse_ts(row.get("record_updated_at"))
+    except ValueError:
+        raise RejectRow("v2_mapping:bad_record_updated_at")
+    if not event_time:
+        raise RejectRow("v2_mapping:missing_record_updated_at")
+
+    def obj(key: str) -> Dict[str, Any]:
+        v = row.get(key)
+        return v if isinstance(v, dict) else {}
+
+    name = subject.get("name") if isinstance(subject.get("name"), dict) else {}
+    gaps = row.get("care_gaps")
+    open_gaps = ([g.get("measure") for g in gaps if isinstance(g, dict) and g.get("status") == "open"]
+                 if isinstance(gaps, list) else None)
+
+    # Consent: only an explicit 'granted' allows outreach. Revoked, missing or
+    # unknown values fail safe to do-not-contact (validate_member flags missing).
+    outreach = obj("consent").get("outreach")
+    if outreach == "granted":
+        prefs: Any = {"phone": True, "sms": False, "do_not_contact": False}
+    elif outreach == "revoked":
+        prefs = {"phone": False, "sms": False, "do_not_contact": True}
+    else:
+        prefs = None
+
+    # Vital status: deceased=true with no/garbled date still means deceased.
+    vs = obj("vital_status")
+    deceased_date: Any = None
+    if vs.get("deceased") is True:
+        deceased_date = vs.get("date") or "unknown"
+    elif vs.get("date"):
+        deceased_date = vs.get("date")
+
+    v1 = {
+        "member_id": subject.get("id"),
+        "first_name": name.get("given"),
+        "last_name": name.get("family"),
+        "phone": obj("telecom").get("phone"),
+        "preferred_language": row.get("language"),
+        "risk_tier": _tier(obj("risk").get("tier")),
+        "open_gaps": open_gaps,
+        "contact_prefs": prefs,
+        "deceased_date": deceased_date,
+    }
+    # "Other fields keep their names" (schema_v2_changes.md).
+    for f in ("sex", "birth_year", "care_manager", "last_contact_at", "last_contact_outcome"):
+        if f in row:
+            v1[f] = row[f]
+    return v1, event_time
+
+
 def validate_claim(row: Any) -> Dict[str, Any]:
     if not isinstance(row, dict):
         raise RejectRow("row_not_object")
@@ -204,6 +281,18 @@ def build_golden(
     else:
         golden["last_contact_at"] = None
         golden["last_contact_outcome"] = None
+
+    # Contact repair: a wrong-number outcome only blocks outreach while the
+    # phone is still the one that was dialled. If a later source version
+    # carries a different phone, the record has been repaired.
+    golden["phone_repaired_after"] = None
+    if golden["last_contact_outcome"] == "wrong_number" and golden.get("phone"):
+        lc = golden["last_contact_at"]
+        with_phone = [v for v in versions if v["record"].get("phone")]
+        # Phone dialled = newest known before the call, else the oldest we hold.
+        before = [v for v in with_phone if v["event_time"] <= lc] or with_phone[-1:]
+        if before and before[0]["record"]["phone"] != golden["phone"]:
+            golden["phone_repaired_after"] = lc
 
     # Safety flags are sticky: any version saying opted-out / deceased wins.
     dnc = [v for v in versions if v["record"]["contact_prefs"]["do_not_contact"]]

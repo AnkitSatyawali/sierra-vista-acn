@@ -34,7 +34,9 @@ def score_member(m: Dict[str, Any], now: datetime) -> Dict[str, Any]:
         return {"eligible": False, "deferred": False, "score": 0,
                 "reasons": ["excluded: no usable phone - needs contact repair"]}
 
-    if m.get("last_contact_outcome") == "wrong_number":
+    # Repaired only if no newer wrong-number outcome was logged since the repair.
+    repaired = m.get("phone_repaired_after") and m.get("phone_repaired_after") == m.get("last_contact_at")
+    if m.get("last_contact_outcome") == "wrong_number" and not repaired:
         return {"eligible": False, "deferred": False, "score": 0,
                 "reasons": ["excluded: last attempt was wrong number - needs contact repair"]}
 

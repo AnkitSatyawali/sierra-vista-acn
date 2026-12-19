@@ -47,6 +47,6 @@ def test_search_by_name_in_body_and_admin():
     r = c.post("/v1/members/search", json={"name": "jefferies"}, headers=CM).json()
     assert r["count"] >= 1
     st = c.get("/v1/admin/status", headers=ADMIN).json()
-    assert st["golden_members"] == 112
+    assert st["golden_members"] == 113  # 112 v1 + 1 v2-only member
     assert c.get("/v1/admin/status", headers=CM).status_code == 403
     assert "ingest status" in c.get("/admin?key=demo-admin-key").text

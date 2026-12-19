@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from . import merge
 
@@ -64,8 +64,11 @@ def _now() -> str:
 
 
 class Store:
-    def __init__(self, path: str, measurement_year: int = 2026, as_of: str = "2026-12-16"):
+    def __init__(self, path: str, measurement_year: int = 2026, as_of: str = "2026-12-16",
+                 accepted_schemas: Tuple[str, ...] = ("v1", "v2")):
         self.path = path
+        # Config switch (SV_MEMBER_SCHEMAS): rollback = drop 'v2'; post-cutover = drop 'v1'.
+        self.accepted_schemas = tuple(accepted_schemas)
         self.measurement_year = measurement_year
         self.as_of = as_of
         self._lock = threading.Lock()  # single writer; SQLite WAL allows concurrent readers
@@ -87,10 +90,15 @@ class Store:
                 (tenant_id, run_id, source, kind, file_name, file_hash, _now()))
             try:
                 self.conn.execute("BEGIN IMMEDIATE")
-                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
-                    raise ValueError("payload must be an object with a 'data' array")
+                schema = merge.detect_schema(payload) if kind == "members" else "v1"
+                if schema not in self.accepted_schemas:
+                    raise ValueError(f"schema {schema} disabled by SV_MEMBER_SCHEMAS")
+                rows_key = "records" if schema == "v2" else "data"
+                if not isinstance(payload, dict) or not isinstance(payload.get(rows_key), list):
+                    raise ValueError(f"payload must be an object with a '{rows_key}' array")
+                stats["schema"] = schema
                 touched = set()
-                for i, row in enumerate(payload["data"]):
+                for i, row in enumerate(payload[rows_key]):
                     stats["rows_in"] += 1
                     try:
                         if kind == "members":
@@ -101,7 +109,11 @@ class Store:
                             raise ValueError(f"unknown kind {kind}")
                     except merge.RejectRow as e:
                         stats["rows_rejected"] += 1
+                        if str(e).startswith("v2_mapping:"):
+                            stats["v2_mapping_failures"] = stats.get("v2_mapping_failures", 0) + 1
                         sid = row.get("member_id") if isinstance(row, dict) else None
+                        if sid is None and isinstance(row, dict) and isinstance(row.get("subject"), dict):
+                            sid = row["subject"].get("id")
                         self.conn.execute(
                             "INSERT INTO rejected_row VALUES (?,?,?,?,?,?)",
                             (tenant_id, run_id, i, str(e), sid if isinstance(sid, str) else None,
@@ -128,11 +140,16 @@ class Store:
         return {"run_id": run_id, "status": status, "error": err, **stats}
 
     def _ingest_member(self, tenant_id, source, run_id, payload, row, stats):
-        rec, issues = merge.validate_member(row)
-        # Event time = source snapshot time (the export has no per-row updated_at).
-        event_time = str(payload.get("snapshot_date") or "")
-        if not event_time:
-            raise merge.RejectRow("missing_snapshot_date")
+        if merge.detect_schema(payload) == "v2":
+            # v2 carries a per-row event time; map to v1 shape, then reuse validation.
+            v1_row, event_time = merge.v2_to_v1(row)
+            rec, issues = merge.validate_member(v1_row)
+        else:
+            rec, issues = merge.validate_member(row)
+            # Event time = source snapshot time (v1 export has no per-row updated_at).
+            event_time = str(payload.get("snapshot_date") or "")
+            if not event_time:
+                raise merge.RejectRow("missing_snapshot_date")
         h = merge.canonical_hash({"event_time": event_time, "record": rec})
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO raw_member VALUES (?,?,?,?,?,?,?)",
