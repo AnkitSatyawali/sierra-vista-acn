@@ -1,0 +1,24 @@
+{
+ "api_version": "v1",
+ "base_url": "https://api.sierra-vista-accountable-care-network.example/v1",
+ "auth": "Bearer token (provided at stage start)",
+ "pagination": {
+  "style": "page",
+  "page_size": 50
+ },
+ "rate_limit": "10 requests/second; HTTP 429 with Retry-After when exceeded",
+ "fields": {
+  "member_id": "synthetic member identifier",
+  "risk_tier": "risk stratification level",
+  "open_gaps": "measure codes with an open care gap as of snapshot_date",
+  "last_contact_at": "timestamp of the most recent logged outreach outcome",
+  "contact_prefs": "member communication preference / opt-out — opted-out members must not be contacted",
+  "deceased_date": "date of death if reported; members with a value must not be contacted"
+ },
+ "endpoints": [
+  "GET /v1/members?page=N",
+  "GET /v1/claims/recent",
+  "POST /v1/outcomes (not implemented in this export — persist outcomes yourself)",
+  "GET /v1/metadata"
+ ]
+}
